@@ -91,10 +91,12 @@ Unknown or missing `--category` defaults to `open-close`.
 
 - Prism validates `open_color` and `close_color`; missing entry points fail install.
 - Installed effects can be removed from **Manage Effects**.
+- After installing, Prism has KWin load the effect to confirm its shaders compile, and reports KWin's errors if they don't. **Manage Effects** re-checks every effect, so breakage after a Plasma upgrade shows up there.
+- **Rebuild Effect** regenerates an effect from its stored original sources with the current Prism version, keeping its enabled state and settings. Use it for effects marked outdated.
 - If KWin reload fails, Prism keeps the generated package and reports the failure.
 
 ## Version
 
-- `0.4.0`
+- `0.5.0`
 - Pete Vagiakos
 - <https://www.github.com/Kombatant/prism>

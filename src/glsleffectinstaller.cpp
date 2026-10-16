@@ -10,12 +10,81 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QSettings>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QThread>
 
 namespace
 {
+// Bump whenever the generated scripts or shader preambles change, so effects
+// installed by an older Prism are flagged for reinstall.
+constexpr int kGeneratorRevision = 2;
+
+QDBusMessage callKWinEffects(const QString &method, const QString &packageId)
+{
+    QDBusMessage message = QDBusMessage::createMethodCall(
+        QStringLiteral("org.kde.KWin"),
+        QStringLiteral("/Effects"),
+        QStringLiteral("org.kde.kwin.Effects"),
+        method);
+    message << packageId;
+    return QDBusConnection::sessionBus().call(message);
+}
+
+QString runJournalctl(const QStringList &arguments)
+{
+    QProcess process;
+    process.start(QStringLiteral("journalctl"), QStringList{QStringLiteral("--user"), QStringLiteral("--no-pager"), QStringLiteral("-q")} + arguments);
+    if (!process.waitForFinished(2000) || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        return {};
+    }
+    return QString::fromUtf8(process.readAllStandardOutput());
+}
+
+QString currentJournalCursor()
+{
+    const QString output = runJournalctl({QStringLiteral("-n"), QStringLiteral("0"), QStringLiteral("--show-cursor")});
+    const QString prefix = QStringLiteral("-- cursor: ");
+    const qsizetype index = output.indexOf(prefix);
+    return index < 0 ? QString() : output.mid(index + prefix.size()).trimmed();
+}
+
+QString kwinErrorsSince(const QString &cursor)
+{
+    if (cursor.isEmpty()) {
+        return {};
+    }
+
+    // KWin's stderr reaches the journal asynchronously, so give it a moment to arrive.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const QStringList lines = runJournalctl({
+            QStringLiteral("-o"), QStringLiteral("cat"),
+            QStringLiteral("--after-cursor=") + cursor,
+            QStringLiteral("_COMM=kwin_wayland"), QStringLiteral("_COMM=kwin_x11"),
+        }).split(QLatin1Char('\n'));
+
+        QStringList errors;
+        for (const QString &line : lines) {
+            // KWin echoes the failing shader source as "line N:..."; keep only the diagnostics.
+            if (line.startsWith(QStringLiteral("line ")) || !line.contains(QStringLiteral("error"), Qt::CaseInsensitive)) {
+                continue;
+            }
+            errors.append(line.trimmed());
+            if (errors.size() == 8) {
+                break;
+            }
+        }
+        if (!errors.isEmpty()) {
+            return errors.join(QLatin1Char('\n'));
+        }
+        QThread::msleep(100);
+    }
+    return {};
+}
+
 QString shaderEntryPoint(bool firstShader)
 {
     return firstShader ? QStringLiteral("open_color") : QStringLiteral("close_color");
@@ -112,19 +181,13 @@ var importedOpenClose = {
         importedOpenClose.closeShaderId = 0;
 
         if (typeof effect.addFragmentShader !== "function" || typeof Effect.MapTexture === "undefined") {
-            print("shader API unavailable");
-            return;
+            throw new Error("shader API unavailable");
         }
 
-        try {
-            importedOpenClose.openShaderId = effect.addFragmentShader(Effect.MapTexture, "open.frag");
-            importedOpenClose.closeShaderId = effect.addFragmentShader(Effect.MapTexture, "close.frag");
-            print("loaded shaders open=" + importedOpenClose.openShaderId + " close=" + importedOpenClose.closeShaderId);
-        } catch (error) {
-            print("shader load failed: " + error);
-            importedOpenClose.openShaderId = 0;
-            importedOpenClose.closeShaderId = 0;
-        }
+        // Let failures propagate: KWin then refuses to load the effect, which Prism detects.
+        importedOpenClose.openShaderId = effect.addFragmentShader(Effect.MapTexture, "open.frag");
+        importedOpenClose.closeShaderId = effect.addFragmentShader(Effect.MapTexture, "close.frag");
+        print("loaded shaders open=" + importedOpenClose.openShaderId + " close=" + importedOpenClose.closeShaderId);
     },
     shaderUniformAnimation: function (shaderId) {
         if (!shaderId) {
@@ -314,19 +377,13 @@ var importedMinimizeRestore = {
         importedMinimizeRestore.minimizeShaderId = 0;
 
         if (typeof effect.addFragmentShader !== "function" || typeof Effect.MapTexture === "undefined") {
-            print("shader API unavailable");
-            return;
+            throw new Error("shader API unavailable");
         }
 
-        try {
-            importedMinimizeRestore.restoreShaderId = effect.addFragmentShader(Effect.MapTexture, "open.frag");
-            importedMinimizeRestore.minimizeShaderId = effect.addFragmentShader(Effect.MapTexture, "close.frag");
-            print("loaded shaders restore=" + importedMinimizeRestore.restoreShaderId + " minimize=" + importedMinimizeRestore.minimizeShaderId);
-        } catch (error) {
-            print("shader load failed: " + error);
-            importedMinimizeRestore.restoreShaderId = 0;
-            importedMinimizeRestore.minimizeShaderId = 0;
-        }
+        // Let failures propagate: KWin then refuses to load the effect, which Prism detects.
+        importedMinimizeRestore.restoreShaderId = effect.addFragmentShader(Effect.MapTexture, "open.frag");
+        importedMinimizeRestore.minimizeShaderId = effect.addFragmentShader(Effect.MapTexture, "close.frag");
+        print("loaded shaders restore=" + importedMinimizeRestore.restoreShaderId + " minimize=" + importedMinimizeRestore.minimizeShaderId);
     },
     shaderUniformAnimation: function (shaderId) {
         if (!shaderId) {
@@ -521,19 +578,13 @@ var importedMaximize = {
         importedMaximize.restoreShaderId = 0;
 
         if (typeof effect.addFragmentShader !== "function" || typeof Effect.MapTexture === "undefined") {
-            print("shader API unavailable");
-            return;
+            throw new Error("shader API unavailable");
         }
 
-        try {
-            importedMaximize.maximizeShaderId = effect.addFragmentShader(Effect.MapTexture, "open.frag");
-            importedMaximize.restoreShaderId = effect.addFragmentShader(Effect.MapTexture, "close.frag");
-            print("loaded shaders maximize=" + importedMaximize.maximizeShaderId + " restore=" + importedMaximize.restoreShaderId);
-        } catch (error) {
-            print("shader load failed: " + error);
-            importedMaximize.maximizeShaderId = 0;
-            importedMaximize.restoreShaderId = 0;
-        }
+        // Let failures propagate: KWin then refuses to load the effect, which Prism detects.
+        importedMaximize.maximizeShaderId = effect.addFragmentShader(Effect.MapTexture, "open.frag");
+        importedMaximize.restoreShaderId = effect.addFragmentShader(Effect.MapTexture, "close.frag");
+        print("loaded shaders maximize=" + importedMaximize.maximizeShaderId + " restore=" + importedMaximize.restoreShaderId);
     },
     shaderUniformAnimation: function (shaderId) {
         if (!shaderId) {
@@ -704,19 +755,13 @@ var importedFullScreen = {
         importedFullScreen.exitShaderId = 0;
 
         if (typeof effect.addFragmentShader !== "function" || typeof Effect.MapTexture === "undefined") {
-            print("shader API unavailable");
-            return;
+            throw new Error("shader API unavailable");
         }
 
-        try {
-            importedFullScreen.enterShaderId = effect.addFragmentShader(Effect.MapTexture, "open.frag");
-            importedFullScreen.exitShaderId = effect.addFragmentShader(Effect.MapTexture, "close.frag");
-            print("loaded shaders enter=" + importedFullScreen.enterShaderId + " exit=" + importedFullScreen.exitShaderId);
-        } catch (error) {
-            print("shader load failed: " + error);
-            importedFullScreen.enterShaderId = 0;
-            importedFullScreen.exitShaderId = 0;
-        }
+        // Let failures propagate: KWin then refuses to load the effect, which Prism detects.
+        importedFullScreen.enterShaderId = effect.addFragmentShader(Effect.MapTexture, "open.frag");
+        importedFullScreen.exitShaderId = effect.addFragmentShader(Effect.MapTexture, "close.frag");
+        print("loaded shaders enter=" + importedFullScreen.enterShaderId + " exit=" + importedFullScreen.exitShaderId);
     },
     shaderUniformAnimation: function (shaderId) {
         if (!shaderId) {
@@ -969,6 +1014,11 @@ GlslEffectInstaller::InstallResult GlslEffectInstaller::installEffect(const Inst
     result.ok = true;
     result.packageId = packageId;
     result.packagePath = targetDirPath;
+    result.health = verifyEffect(packageId);
+    if (result.health.health == Health::Broken) {
+        result.message = QStringLiteral("Installed %1, but KWin could not load it.").arg(request.effectName.trimmed());
+        return result;
+    }
     result.message = QStringLiteral("Installed %1. It should now appear in System Settings -> Desktop Effects / Animations.").arg(request.effectName.trimmed());
     return result;
 }
@@ -1017,6 +1067,8 @@ QList<GlslEffectInstaller::InstalledEffect> GlslEffectInstaller::installedEffect
         kwinSettings.beginGroup(QStringLiteral("Plugins"));
         effect.enabled = kwinSettings.value(effect.packageId + QStringLiteral("Enabled"), false).toBool();
         kwinSettings.endGroup();
+
+        effect.health = verifyEffect(effect.packageId);
 
         effects.append(effect);
     }
@@ -1075,6 +1127,129 @@ bool GlslEffectInstaller::removeInstalledEffect(const QString &packageId, QStrin
     }
 
     return true;
+}
+
+GlslEffectInstaller::HealthReport GlslEffectInstaller::verifyEffect(const QString &packageId) const
+{
+    // Older packages swallow shader errors, so a successful load would prove nothing.
+    const QJsonObject importObject = readJsonObjectFile(packageRoot() + QLatin1Char('/') + packageId + QStringLiteral("/import.json"));
+    if (importObject.value(QStringLiteral("generatorRevision")).toInt(0) < kGeneratorRevision) {
+        return {
+            .health = Health::Outdated,
+            .detail = QStringLiteral("Created by an older version of Prism. Reinstall it to pick up generator fixes and enable load checks."),
+        };
+    }
+
+    const QDBusMessage loadedReply = callKWinEffects(QStringLiteral("isEffectLoaded"), packageId);
+    if (loadedReply.type() != QDBusMessage::ReplyMessage) {
+        return {.health = Health::Unknown, .detail = QStringLiteral("Could not query KWin: %1").arg(loadedReply.errorMessage())};
+    }
+    const bool wasLoaded = loadedReply.arguments().value(0).toBool();
+    const QString journalCursor = currentJournalCursor();
+
+    // Actually loading the effect is the only reliable test: KWin compiles the shaders with its own
+    // preamble and the real GPU driver, and both change between Plasma releases. Reloading an
+    // already-loaded effect also makes KWin pick up freshly installed files.
+    if (wasLoaded) {
+        callKWinEffects(QStringLiteral("unloadEffect"), packageId);
+    }
+    const QDBusMessage loadReply = callKWinEffects(QStringLiteral("loadEffect"), packageId);
+    if (loadReply.type() != QDBusMessage::ReplyMessage) {
+        return {.health = Health::Unknown, .detail = QStringLiteral("Could not query KWin: %1").arg(loadReply.errorMessage())};
+    }
+    if (loadReply.arguments().value(0).toBool()) {
+        if (!wasLoaded) {
+            callKWinEffects(QStringLiteral("unloadEffect"), packageId);
+        }
+        return {.health = Health::Ok};
+    }
+
+    QString detail = QStringLiteral("KWin failed to load this effect, so it will not animate anything.");
+    const QString errors = kwinErrorsSince(journalCursor);
+    if (!errors.isEmpty()) {
+        detail += QStringLiteral("\n\nKWin reported:\n") + errors;
+    }
+    return {.health = Health::Broken, .detail = detail};
+}
+
+GlslEffectInstaller::InstallResult GlslEffectInstaller::rebuildEffect(const QString &packageId) const
+{
+    InstallResult result;
+
+    const QString packagePath = packageRoot() + QLatin1Char('/') + packageId;
+    const QJsonObject metadataObject = readJsonObjectFile(packagePath + QStringLiteral("/metadata.json"));
+    const QJsonObject oldManifest = readJsonObjectFile(packagePath + QStringLiteral("/import.json"));
+    const QString effectName = metadataObject.value(QStringLiteral("KPlugin")).toObject().value(QStringLiteral("Name")).toString();
+    if (effectName.isEmpty()) {
+        result.message = QStringLiteral("Could not read the effect metadata from %1.").arg(packagePath);
+        return result;
+    }
+
+    const QString idPrefix = QStringLiteral("kwin6_effect_glsl_");
+    const QList<CategorySpec> specs = categories();
+    const auto specIt = std::find_if(specs.cbegin(), specs.cend(), [&](const CategorySpec &spec) {
+        return packageId.startsWith(idPrefix + spec.id + QLatin1Char('_'));
+    });
+    if (specIt == specs.cend()) {
+        result.message = QStringLiteral("Could not determine the category of %1.").arg(packageId);
+        return result;
+    }
+
+    // installEffect() wipes the package directory, raw sources included, so work from copies.
+    QTemporaryDir stagingDir;
+    if (!stagingDir.isValid()) {
+        result.message = QStringLiteral("Failed to create a temporary directory for the rebuild.");
+        return result;
+    }
+
+    InstallRequest request;
+    request.effectName = effectName;
+    request.category = specIt->category;
+
+    const QString rawDir = packagePath + QStringLiteral("/contents/raw");
+    if (QFile::exists(rawDir + QStringLiteral("/source.kdl"))) {
+        request.kdlPath = stagingDir.filePath(QStringLiteral("source.kdl"));
+        if (!copyFileReplacing(rawDir + QStringLiteral("/source.kdl"), request.kdlPath)) {
+            result.message = QStringLiteral("Failed to stage the original KDL source.");
+            return result;
+        }
+    } else {
+        request.firstShaderPath = stagingDir.filePath(QStringLiteral("first.glsl"));
+        request.secondShaderPath = stagingDir.filePath(QStringLiteral("second.glsl"));
+        if (!copyFileReplacing(rawDir + QStringLiteral("/first.raw.glsl"), request.firstShaderPath) ||
+            !copyFileReplacing(rawDir + QStringLiteral("/second.raw.glsl"), request.secondShaderPath)) {
+            result.message = QStringLiteral("The original shader sources are missing from %1. Import the effect again manually.").arg(rawDir);
+            return result;
+        }
+    }
+
+    if (buildPackageId(request) != packageId) {
+        result.message = QStringLiteral("Rebuilding %1 would produce a different package id; import it again manually.").arg(effectName);
+        return result;
+    }
+
+    result = installEffect(request);
+    if (!result.ok) {
+        return result;
+    }
+
+    // Point the manifest back at the user's original files rather than the staging copies.
+    QJsonObject manifest = readJsonObjectFile(packagePath + QStringLiteral("/import.json"));
+    for (const QString &key : {QStringLiteral("kdlPath"), QStringLiteral("firstShaderPath"), QStringLiteral("secondShaderPath"), QStringLiteral("importedAt")}) {
+        manifest.remove(key);
+        if (oldManifest.contains(key)) {
+            manifest.insert(key, oldManifest.value(key));
+        }
+    }
+    manifest.insert(QStringLiteral("rebuiltAt"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+    writeTextFile(packagePath + QStringLiteral("/import.json"), QString::fromUtf8(QJsonDocument(manifest).toJson(QJsonDocument::Indented)));
+
+    if (result.health.health != Health::Broken) {
+        result.message = QStringLiteral("Rebuilt %1.").arg(effectName);
+    } else {
+        result.message = QStringLiteral("Rebuilt %1, but KWin still could not load it.").arg(effectName);
+    }
+    return result;
 }
 
 GlslEffectInstaller::KdlImport GlslEffectInstaller::parseKdlFile(const QString &path) const
@@ -1181,9 +1356,10 @@ QString GlslEffectInstaller::convertShaderSource(const QString &sourceCode, cons
               "uniform int textureHeight;\n"
               "in vec2 texcoord0;\n"
               "out vec4 fragColor;\n"
+              "#define texture2D texture\n"
               "\n"
-              "vec2 uSize = vec2(textureWidth, textureHeight);\n"
-              "vec2 iTexCoord = vec2(texcoord0.x, 1.0 - texcoord0.y);\n"
+              "#define uSize vec2(float(textureWidth), float(textureHeight))\n"
+              "#define iTexCoord vec2(texcoord0.x, 1.0 - texcoord0.y)\n"
               "\n"
               "vec4 niriTexture2D(sampler2D tex, vec2 uv)\n"
               "{\n"
@@ -1243,8 +1419,8 @@ QString GlslEffectInstaller::convertShaderSource(const QString &sourceCode, cons
               "uniform int textureHeight;\n"
               "varying vec2 texcoord0;\n"
               "\n"
-              "vec2 uSize = vec2(textureWidth, textureHeight);\n"
-              "vec2 iTexCoord = vec2(texcoord0.x, 1.0 - texcoord0.y);\n"
+              "#define uSize vec2(float(textureWidth), float(textureHeight))\n"
+              "#define iTexCoord vec2(texcoord0.x, 1.0 - texcoord0.y)\n"
               "\n"
               "vec4 niriTexture2D(sampler2D tex, vec2 uv)\n"
               "{\n"
@@ -1352,6 +1528,7 @@ QString GlslEffectInstaller::buildManifest(const InstallRequest &request, const 
     rootObject.insert(QStringLiteral("category"), spec.displayName);
     rootObject.insert(QStringLiteral("sourceKind"), sourceKind);
     rootObject.insert(QStringLiteral("defaultDurationMs"), defaultDurationMs);
+    rootObject.insert(QStringLiteral("generatorRevision"), kGeneratorRevision);
     if (!request.kdlPath.trimmed().isEmpty()) {
         rootObject.insert(QStringLiteral("kdlPath"), request.kdlPath.trimmed());
     } else {

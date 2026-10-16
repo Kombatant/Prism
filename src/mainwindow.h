@@ -35,6 +35,7 @@ private Q_SLOTS:
     void filterInstalledEffects(const QString &text);
     void updateInstalledEffectSelection();
     void removeSelectedEffect();
+    void rebuildSelectedEffect();
     void switchToImportTab();
 
 private:
@@ -67,6 +68,7 @@ private:
     QLineEdit *m_effectSearchEdit = nullptr;
     QListWidget *m_effectsList = nullptr;
     QPushButton *m_refreshEffectsButton = nullptr;
+    QPushButton *m_rebuildEffectButton = nullptr;
     QPushButton *m_removeEffectButton = nullptr;
 
     QLabel *m_infoLabel = nullptr;

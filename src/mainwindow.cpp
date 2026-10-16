@@ -7,6 +7,7 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -25,6 +26,21 @@ QString formatSourceKind(const QString &sourceKind)
     return sourceKind.compare(QStringLiteral("kdl"), Qt::CaseInsensitive) == 0
         ? QStringLiteral("KDL import")
         : QStringLiteral("GLSL import");
+}
+
+QString formatHealth(GlslEffectInstaller::Health health)
+{
+    switch (health) {
+    case GlslEffectInstaller::Health::Ok:
+        return QStringLiteral("loads OK");
+    case GlslEffectInstaller::Health::Broken:
+        return QStringLiteral("FAILS TO LOAD");
+    case GlslEffectInstaller::Health::Outdated:
+        return QStringLiteral("outdated, reinstall");
+    case GlslEffectInstaller::Health::Unknown:
+        break;
+    }
+    return QStringLiteral("not verified");
 }
 
 QString cssColor(const QColor &color)
@@ -238,6 +254,10 @@ QWidget *MainWindow::buildManageTab()
     auto *actionsLayout = new QHBoxLayout();
     actionsLayout->setSpacing(10);
     actionsLayout->addStretch(1);
+    m_rebuildEffectButton = new QPushButton(QStringLiteral("Rebuild Effect"), tab);
+    m_rebuildEffectButton->setToolTip(QStringLiteral("Regenerate the effect from its original sources with this version of Prism."));
+    m_rebuildEffectButton->setEnabled(false);
+    actionsLayout->addWidget(m_rebuildEffectButton);
     m_removeEffectButton = new QPushButton(QStringLiteral("Remove Effect"), tab);
     m_removeEffectButton->setObjectName(QStringLiteral("dangerButton"));
     m_removeEffectButton->setEnabled(false);
@@ -248,6 +268,7 @@ QWidget *MainWindow::buildManageTab()
     connect(m_refreshEffectsButton, &QPushButton::clicked, this, &MainWindow::refreshInstalledEffects);
     connect(m_effectSearchEdit, &QLineEdit::textChanged, this, &MainWindow::filterInstalledEffects);
     connect(m_effectsList, &QListWidget::itemSelectionChanged, this, &MainWindow::updateInstalledEffectSelection);
+    connect(m_rebuildEffectButton, &QPushButton::clicked, this, &MainWindow::rebuildSelectedEffect);
     connect(m_removeEffectButton, &QPushButton::clicked, this, &MainWindow::removeSelectedEffect);
 
     return tab;
@@ -273,7 +294,7 @@ QWidget *MainWindow::buildAboutTab()
     detailsLabel->setOpenExternalLinks(true);
     detailsLabel->setWordWrap(true);
     detailsLabel->setText(QStringLiteral(
-        "<p><b>Version:</b> 0.4.0</p>"
+        "<p><b>Version:</b> 0.5.0</p>"
         "<p><b>Author:</b> Pete Vagiakos</p>"
         "<p><b>GitHub:</b> <a href=\"https://www.github.com/Kombatant/prism\">https://www.github.com/Kombatant/prism</a></p>"
         "<p>Use Prism to import GLSL shader pairs or supported KDL sources, generate KWin effect packages, "
@@ -449,6 +470,15 @@ void MainWindow::installEffect()
     }
 
     refreshInstalledEffects();
+    updateStatus(result.message);
+    if (result.health.health == GlslEffectInstaller::Health::Broken) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("Effect Installed With Errors"),
+            QStringLiteral("%1\n\n%2\n\nPackage ID: %3\nInstalled to: %4")
+                .arg(result.message, result.health.detail, result.packageId, result.packagePath));
+        return;
+    }
     QMessageBox::information(
         this,
         QStringLiteral("Effect Installed"),
@@ -501,17 +531,29 @@ void MainWindow::refreshInstalledEffects()
     m_installedEffects = m_installer.installedEffects();
 
     m_effectsList->clear();
+    int needsAttention = 0;
     for (const GlslEffectInstaller::InstalledEffect &effect : m_installedEffects) {
         auto *item = new QListWidgetItem(effectSummary(effect), m_effectsList);
         item->setData(Qt::UserRole, effect.packageId);
-        item->setToolTip(effect.packagePath);
+        item->setToolTip(effect.health.detail.isEmpty()
+            ? effect.packagePath
+            : effect.packagePath + QStringLiteral("\n\n") + effect.health.detail);
+        if (effect.health.health == GlslEffectInstaller::Health::Broken) {
+            item->setIcon(QIcon::fromTheme(QStringLiteral("dialog-error")));
+            ++needsAttention;
+        } else if (effect.health.health == GlslEffectInstaller::Health::Outdated) {
+            item->setIcon(QIcon::fromTheme(QStringLiteral("dialog-warning")));
+            ++needsAttention;
+        }
     }
 
     m_tabs->setTabText(1, QStringLiteral("Manage Effects (%1)").arg(m_installedEffects.size()));
     filterInstalledEffects(filterText);
     updateInstalledEffectSelection();
 
-    updateStatus(QStringLiteral("KWin compositor active — %1 imported effects detected.").arg(m_installedEffects.size()));
+    updateStatus(needsAttention > 0
+        ? QStringLiteral("%1 of %2 imported effects need attention — hover them in Manage Effects for details.").arg(needsAttention).arg(m_installedEffects.size())
+        : QStringLiteral("KWin compositor active — %1 imported effects detected.").arg(m_installedEffects.size()));
 }
 
 void MainWindow::filterInstalledEffects(const QString &text)
@@ -527,6 +569,7 @@ void MainWindow::filterInstalledEffects(const QString &text)
 void MainWindow::updateInstalledEffectSelection()
 {
     const GlslEffectInstaller::InstalledEffect *effect = selectedInstalledEffect();
+    m_rebuildEffectButton->setEnabled(effect);
     m_removeEffectButton->setEnabled(effect && !effect->enabled);
 }
 
@@ -565,6 +608,37 @@ void MainWindow::removeSelectedEffect()
     updateStatus(errorMessage.isEmpty()
         ? QStringLiteral("Removed %1.").arg(displayName)
         : errorMessage);
+}
+
+void MainWindow::rebuildSelectedEffect()
+{
+    const GlslEffectInstaller::InstalledEffect *effect = selectedInstalledEffect();
+    if (!effect) {
+        return;
+    }
+
+    const QString packageId = effect->packageId;
+    const GlslEffectInstaller::InstallResult result = m_installer.rebuildEffect(packageId);
+    if (!result.ok) {
+        QMessageBox::warning(this, QStringLiteral("Rebuild Failed"), result.message);
+        updateStatus(result.message);
+        return;
+    }
+
+    refreshInstalledEffects();
+    for (int index = 0; index < m_effectsList->count(); ++index) {
+        if (m_effectsList->item(index)->data(Qt::UserRole).toString() == packageId) {
+            m_effectsList->setCurrentRow(index);
+            break;
+        }
+    }
+    updateStatus(result.message);
+    if (result.health.health == GlslEffectInstaller::Health::Broken) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("Rebuilt With Errors"),
+            QStringLiteral("%1\n\n%2").arg(result.message, result.health.detail));
+    }
 }
 
 void MainWindow::switchToImportTab()
@@ -615,8 +689,8 @@ const GlslEffectInstaller::InstalledEffect *MainWindow::selectedInstalledEffect(
 QString MainWindow::effectSummary(const GlslEffectInstaller::InstalledEffect &effect) const
 {
     const QString state = effect.enabled ? QStringLiteral("enabled") : QStringLiteral("disabled");
-    return QStringLiteral("%1\n%2 · %3 · %4 KiB · %5")
+    return QStringLiteral("%1\n%2 · %3 · %4 KiB · %5 · %6")
         .arg(effect.name, effect.category, formatSourceKind(effect.sourceKind))
         .arg(effect.sizeKiB)
-        .arg(state);
+        .arg(state, formatHealth(effect.health.health));
 }

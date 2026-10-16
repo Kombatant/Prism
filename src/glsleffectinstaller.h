@@ -23,6 +23,18 @@ public:
         QString secondShaderLabel;
     };
 
+    enum class Health {
+        Unknown,
+        Ok,
+        Broken,
+        Outdated,
+    };
+
+    struct HealthReport {
+        Health health = Health::Unknown;
+        QString detail;
+    };
+
     struct InstallRequest {
         QString effectName;
         Category category = Category::OpenClose;
@@ -37,6 +49,7 @@ public:
         QString packageId;
         QString packagePath;
         QString message;
+        HealthReport health;
     };
 
     struct InstalledEffect {
@@ -47,6 +60,7 @@ public:
         QString packagePath;
         bool enabled = false;
         int sizeKiB = 0;
+        HealthReport health;
     };
 
     static QList<CategorySpec> categories();
@@ -55,6 +69,8 @@ public:
     InstallResult installEffect(const InstallRequest &request) const;
     QList<InstalledEffect> installedEffects() const;
     bool removeInstalledEffect(const QString &packageId, QString *errorMessage = nullptr) const;
+    HealthReport verifyEffect(const QString &packageId) const;
+    InstallResult rebuildEffect(const QString &packageId) const;
 
 private:
     struct KdlImport {
