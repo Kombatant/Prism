@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QJsonObject>
+#include <QPointF>
 #include <QString>
 
 class GlslEffectInstaller
@@ -23,6 +24,12 @@ public:
         QString secondShaderLabel;
     };
 
+    struct TaskbarAnchor {
+        QString id;
+        QString label;
+        QPointF position;
+    };
+
     enum class Health {
         Unknown,
         Ok,
@@ -42,6 +49,8 @@ public:
         QString secondShaderPath;
         QString kdlPath;
         bool reuseSingleShaderForBoth = false;
+        QString taskbarAnchor;
+        bool reverseOnInterrupt = false;
     };
 
     struct InstallResult {
@@ -57,6 +66,7 @@ public:
         QString name;
         QString category;
         QString sourceKind;
+        QString taskbarAnchor;
         QString packagePath;
         bool enabled = false;
         int sizeKiB = 0;
@@ -65,6 +75,7 @@ public:
 
     static QList<CategorySpec> categories();
     static CategorySpec categorySpec(Category category);
+    static const QList<TaskbarAnchor> &taskbarAnchors();
 
     InstallResult installEffect(const InstallRequest &request) const;
     QList<InstalledEffect> installedEffects() const;
@@ -91,7 +102,7 @@ private:
     QString buildPackageId(const InstallRequest &request) const;
     QString buildMetadata(const InstallRequest &request, const QString &packageId) const;
     QString buildManifest(const InstallRequest &request, const QString &packageId, int defaultDurationMs, const QString &sourceKind) const;
-    QString buildMainScript(Category category, int defaultDurationMs) const;
+    QString buildMainScript(const InstallRequest &request, int defaultDurationMs) const;
     QString buildConfigXml(int defaultDurationMs) const;
     QString buildConfigUi() const;
     QJsonObject readJsonObjectFile(const QString &path) const;

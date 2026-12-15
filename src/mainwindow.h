@@ -57,6 +57,9 @@ private:
 
     QLineEdit *m_effectNameEdit = nullptr;
     QComboBox *m_categoryCombo = nullptr;
+    QLabel *m_taskbarLabel = nullptr;
+    QComboBox *m_taskbarCombo = nullptr;
+    QCheckBox *m_reverseCheck = nullptr;
     QLabel *m_firstShaderLabel = nullptr;
     QLineEdit *m_firstShaderEdit = nullptr;
     QPushButton *m_firstShaderButton = nullptr;

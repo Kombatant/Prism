@@ -19,8 +19,7 @@
 
 namespace
 {
-// Bump whenever the generated scripts or shader preambles change, so effects
-// installed by an older Prism are flagged for reinstall.
+// Bump for generator fixes that require existing packages to be rebuilt.
 constexpr int kGeneratorRevision = 2;
 
 QDBusMessage callKWinEffects(const QString &method, const QString &packageId)
@@ -286,9 +285,138 @@ importedOpenClose.init();
 )JS");
 }
 
-QString minimizeRestoreScript()
+const GlslEffectInstaller::TaskbarAnchor *findTaskbarAnchor(const QString &id)
 {
-    return QStringLiteral(R"JS(
+    for (const auto &anchor : GlslEffectInstaller::taskbarAnchors()) {
+        if (anchor.id == id) {
+            return &anchor;
+        }
+    }
+    return nullptr;
+}
+
+QString taskbarPlayback(const QPointF &anchor, bool reverseOnInterrupt)
+{
+    return QStringLiteral(R"JS(    validRect: function (r) {
+        return r && Number.isFinite(r.x) && Number.isFinite(r.y) &&
+            Number.isFinite(r.width) && r.width > 0 && Number.isFinite(r.height) && r.height > 0;
+    },
+    taskbarTarget: function (window) {
+        const valid = importedMinimizeRestore.validRect;
+        // KWin supplies both rectangles in global logical pixels, even across outputs.
+        const icon = window.iconGeometry;
+        if (valid(icon)) {
+            return {x: icon.x + icon.width / 2, y: icon.y + icon.height / 2};
+        }
+
+        const screen = window.screen && window.screen.geometry;
+        const bounds = valid(screen) ? screen : effects.virtualScreenGeometry;
+        if (!valid(bounds)) {
+            return null;
+        }
+
+        // Without a published button, prefer long Plasma panels on this output.
+        let panel = null;
+        let bestScore = 0;
+        for (const other of effects.stackingOrder) {
+            if (!other.dock || other.deleted || other.onCurrentDesktop === false ||
+                other.onCurrentActivity === false || !valid(other.geometry)) {
+                continue;
+            }
+            const r = other.geometry;
+            const x = r.x + r.width / 2;
+            const y = r.y + r.height / 2;
+            if (x < bounds.x || x >= bounds.x + bounds.width ||
+                y < bounds.y || y >= bounds.y + bounds.height) {
+                continue;
+            }
+            const score = Math.max(r.width, r.height) *
+                (String(other.windowClass).includes("plasmashell") ? 2 : 1);
+            if (score > bestScore) {
+                panel = {x: x, y: y};
+                bestScore = score;
+            }
+        }
+        return panel || {x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height - 12};
+    },
+    finishTaskbar: function (window) {
+        if (window && window.prismTaskbarRun) {
+            delete window.prismTaskbarRun;
+            importedMinimizeRestore.cleanupForcedRoles(window);
+        }
+    },
+    playTaskbar: function (window, minimizing) {
+        const self = importedMinimizeRestore;
+        const frame = window.geometry;
+        const enabled = !effects.hasActiveFullScreenEffect && self.duration > 0 &&
+            self.shouldAnimateWindow(window) && self.validRect(frame);
+        const active = window.prismTaskbarRun;
+        if (active) {
+            const reverseOnInterrupt = %3;
+            const direction = active.minimizing === minimizing ? Effect.Forward : Effect.Backward;
+            if (enabled && reverseOnInterrupt && redirect(active.ids, direction)) {
+                return;
+            }
+            cancel(active.ids);
+            self.finishTaskbar(window);
+        }
+        if (!enabled) {
+            return;
+        }
+
+        const shader = minimizing ? self.minimizeShaderId : self.restoreShaderId;
+        const animations = self.shaderUniformAnimation(shader);
+        if (!animations.length) {
+            return;
+        }
+        const target = self.taskbarTarget(window);
+        if (target) {
+            const offset = {
+                value1: target.x - (frame.x + frame.width * %1),
+                value2: target.y - (frame.y + frame.height * %2)
+            };
+            const zero = {value1: 0, value2: 0};
+            animations.push({
+                type: Effect.Translation,
+                from: minimizing ? zero : offset,
+                to: minimizing ? offset : zero,
+                curve: minimizing ? QEasingCurve.InQuad : QEasingCurve.OutQuad
+            });
+        }
+
+        self.setCommonUniforms(shader, minimizing ? "minimize" : "restore", !minimizing, window.fullScreen);
+        self.setupForcedRoles(window);
+        window.prismTaskbarRun = {minimizing: minimizing, ids: []};
+        try {
+            window.prismTaskbarRun.ids = animate({
+                window: window,
+                curve: QEasingCurve.Linear,
+                duration: self.duration,
+                keepAlive: false,
+                animations: animations
+            });
+        } catch (error) {
+            self.finishTaskbar(window);
+            throw error;
+        }
+    },
+    slotWindowMinimized: function (window) {
+        importedMinimizeRestore.playTaskbar(window, true);
+    },
+    slotWindowUnminimized: function (window) {
+        importedMinimizeRestore.playTaskbar(window, false);
+    },
+)JS").arg(anchor.x()).arg(anchor.y()).arg(reverseOnInterrupt ? QStringLiteral("true") : QStringLiteral("false"));
+}
+
+QString minimizeRestoreScript(int duration, const GlslEffectInstaller::TaskbarAnchor *anchor, bool reverseOnInterrupt)
+{
+    // Keep in-place output stable. Like the other optional uniforms, uSeed can
+    // be optimized away when a shader (e.g. Polar) never reads it.
+    const QString seedDiagnostic = anchor ? QString() : QStringLiteral(R"JS(
+            print("failed to set uSeed: " + error);
+        )JS");
+    const QString common = QStringLiteral(R"JS(
 "use strict";
 
 function print(message) {
@@ -368,9 +496,7 @@ var importedMinimizeRestore = {
 
         try {
             effect.setUniform(shaderId, "uSeed", importedMinimizeRestore.hashString(seedValue));
-        } catch (error) {
-            print("failed to set uSeed: " + error);
-        }
+        } catch (error) {%2}
     },
     loadShaders: function () {
         importedMinimizeRestore.restoreShaderId = 0;
@@ -398,7 +524,9 @@ var importedMinimizeRestore = {
             to: 1.0
         }];
     },
-    stopAnimation: function (window, key) {
+)JS").arg(duration).arg(seedDiagnostic);
+
+    const QString playback = anchor ? taskbarPlayback(anchor->position, reverseOnInterrupt) : QStringLiteral(R"JS(    stopAnimation: function (window, key) {
         if (!window[key]) {
             return;
         }
@@ -456,7 +584,9 @@ var importedMinimizeRestore = {
             animations: animations
         });
     },
-    slotWindowAdded: function (window) {
+)JS");
+
+    return common + playback + QStringLiteral(R"JS(    slotWindowAdded: function (window) {
         if (!importedMinimizeRestore.shouldAnimateWindow(window) || window.importedMinimizeRestoreTracked) {
             return;
         }
@@ -472,7 +602,7 @@ var importedMinimizeRestore = {
     },
     init: function () {
         effect.configChanged.connect(importedMinimizeRestore.loadConfig);
-        effect.animationEnded.connect(importedMinimizeRestore.cleanupForcedRoles);
+        effect.animationEnded.connect(importedMinimizeRestore.%1);
         effects.windowAdded.connect(importedMinimizeRestore.slotWindowAdded);
         for (const window of effects.stackingOrder) {
             importedMinimizeRestore.slotWindowAdded(window);
@@ -484,7 +614,7 @@ var importedMinimizeRestore = {
 };
 
 importedMinimizeRestore.init();
-)JS");
+)JS").arg(anchor ? QStringLiteral("finishTaskbar") : QStringLiteral("cleanupForcedRoles"));
 }
 
 QString maximizeScript()
@@ -899,12 +1029,33 @@ GlslEffectInstaller::CategorySpec GlslEffectInstaller::categorySpec(Category cat
     return categories().constFirst();
 }
 
+const QList<GlslEffectInstaller::TaskbarAnchor> &GlslEffectInstaller::taskbarAnchors()
+{
+    static const QList<TaskbarAnchor> anchors{
+        {QStringLiteral("bottom-center"), QStringLiteral("Bottom centre"), {0.5, 1.0}},
+        {QStringLiteral("center"), QStringLiteral("Centre"), {0.5, 0.5}},
+        {QStringLiteral("top-center"), QStringLiteral("Top centre"), {0.5, 0.0}},
+        {QStringLiteral("left-center"), QStringLiteral("Left centre"), {0.0, 0.5}},
+        {QStringLiteral("right-center"), QStringLiteral("Right centre"), {1.0, 0.5}},
+    };
+    return anchors;
+}
+
 GlslEffectInstaller::InstallResult GlslEffectInstaller::installEffect(const InstallRequest &request) const
 {
     InstallResult result;
 
     if (request.effectName.trimmed().isEmpty()) {
         result.message = QStringLiteral("Effect name is required.");
+        return result;
+    }
+    if (!request.taskbarAnchor.isEmpty() &&
+        (request.category != Category::MinimizeRestore || !findTaskbarAnchor(request.taskbarAnchor))) {
+        result.message = QStringLiteral("Choose a valid taskbar anchor for a minimize/restore effect.");
+        return result;
+    }
+    if (request.reverseOnInterrupt && request.taskbarAnchor.isEmpty()) {
+        result.message = QStringLiteral("Reversing an interrupted animation requires taskbar movement.");
         return result;
     }
     QString firstShaderSource;
@@ -991,7 +1142,7 @@ GlslEffectInstaller::InstallResult GlslEffectInstaller::installEffect(const Inst
     if (!rawInputsWritten ||
         !writeTextFile(targetDirPath + QStringLiteral("/metadata.json"), buildMetadata(request, packageId)) ||
         !writeTextFile(targetDirPath + QStringLiteral("/import.json"), buildManifest(request, packageId, defaultDurationMs, sourceKind)) ||
-        !writeTextFile(codeDir + QStringLiteral("/main.js"), buildMainScript(request.category, defaultDurationMs)) ||
+        !writeTextFile(codeDir + QStringLiteral("/main.js"), buildMainScript(request, defaultDurationMs)) ||
         !writeTextFile(configDir + QStringLiteral("/main.xml"), buildConfigXml(defaultDurationMs)) ||
         !writeTextFile(uiDir + QStringLiteral("/config.ui"), buildConfigUi()) ||
         !writeTextFile(shaderDir + QStringLiteral("/open.frag"), convertedFirst) ||
@@ -1044,6 +1195,7 @@ QList<GlslEffectInstaller::InstalledEffect> GlslEffectInstaller::installedEffect
         effect.name = pluginObject.value(QStringLiteral("Name")).toString(packageDir);
         effect.category = pluginObject.value(QStringLiteral("Category")).toString();
         effect.sourceKind = importObject.value(QStringLiteral("sourceKind")).toString(QStringLiteral("glsl"));
+        effect.taskbarAnchor = importObject.value(QStringLiteral("taskbarAnchor")).toString();
         effect.packagePath = packagePath;
 
         QDir dir(packagePath);
@@ -1205,6 +1357,10 @@ GlslEffectInstaller::InstallResult GlslEffectInstaller::rebuildEffect(const QStr
     InstallRequest request;
     request.effectName = effectName;
     request.category = specIt->category;
+    if (request.category == Category::MinimizeRestore) {
+        request.taskbarAnchor = oldManifest.value(QStringLiteral("taskbarAnchor")).toString();
+        request.reverseOnInterrupt = oldManifest.value(QStringLiteral("reverseOnInterrupt")).toBool();
+    }
 
     const QString rawDir = packagePath + QStringLiteral("/contents/raw");
     if (QFile::exists(rawDir + QStringLiteral("/source.kdl"))) {
@@ -1529,6 +1685,10 @@ QString GlslEffectInstaller::buildManifest(const InstallRequest &request, const 
     rootObject.insert(QStringLiteral("sourceKind"), sourceKind);
     rootObject.insert(QStringLiteral("defaultDurationMs"), defaultDurationMs);
     rootObject.insert(QStringLiteral("generatorRevision"), kGeneratorRevision);
+    if (!request.taskbarAnchor.isEmpty()) {
+        rootObject.insert(QStringLiteral("taskbarAnchor"), request.taskbarAnchor);
+        rootObject.insert(QStringLiteral("reverseOnInterrupt"), request.reverseOnInterrupt);
+    }
     if (!request.kdlPath.trimmed().isEmpty()) {
         rootObject.insert(QStringLiteral("kdlPath"), request.kdlPath.trimmed());
     } else {
@@ -1539,11 +1699,11 @@ QString GlslEffectInstaller::buildManifest(const InstallRequest &request, const 
     return QString::fromUtf8(QJsonDocument(rootObject).toJson(QJsonDocument::Indented));
 }
 
-QString GlslEffectInstaller::buildMainScript(Category category, int defaultDurationMs) const
+QString GlslEffectInstaller::buildMainScript(const InstallRequest &request, int defaultDurationMs) const
 {
-    switch (category) {
+    switch (request.category) {
     case Category::MinimizeRestore:
-        return minimizeRestoreScript().arg(defaultDurationMs);
+        return minimizeRestoreScript(defaultDurationMs, findTaskbarAnchor(request.taskbarAnchor), request.reverseOnInterrupt);
     case Category::Maximize:
         return maximizeScript().arg(defaultDurationMs);
     case Category::FullScreen:

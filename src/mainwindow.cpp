@@ -2,6 +2,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -173,6 +174,24 @@ QWidget *MainWindow::buildImportTab()
     m_reuseSingleShaderCheck = new QCheckBox(QStringLiteral("Apply the first shader for both effects"), tab);
     formLayout->addRow(QString(), m_reuseSingleShaderCheck);
 
+    m_taskbarLabel = new QLabel(QStringLiteral("Taskbar movement"), tab);
+    m_taskbarCombo = new QComboBox(tab);
+    m_taskbarCombo->addItem(QStringLiteral("Off"));
+    for (const auto &anchor : GlslEffectInstaller::taskbarAnchors()) {
+        m_taskbarCombo->addItem(anchor.label, anchor.id);
+    }
+    formLayout->addRow(m_taskbarLabel, m_taskbarCombo);
+    m_reverseCheck = new QCheckBox(QStringLiteral("Reverse on quick toggles (matching shaders only)"), tab);
+    m_reverseCheck->setToolTip(QStringLiteral("Use when the restore shader plays the minimize effect backwards, as in Polar."));
+    formLayout->addRow(QString(), m_reverseCheck);
+    m_reverseCheck->hide();
+    connect(m_taskbarCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
+        m_reverseCheck->setVisible(index > 0);
+        if (index == 0) {
+            m_reverseCheck->setChecked(false);
+        }
+    });
+
     layout->addLayout(formLayout);
 
     auto *infoFrame = new QFrame(tab);
@@ -294,11 +313,11 @@ QWidget *MainWindow::buildAboutTab()
     detailsLabel->setOpenExternalLinks(true);
     detailsLabel->setWordWrap(true);
     detailsLabel->setText(QStringLiteral(
-        "<p><b>Version:</b> 0.5.0</p>"
+        "<p><b>Version:</b> %1</p>"
         "<p><b>Author:</b> Pete Vagiakos</p>"
         "<p><b>GitHub:</b> <a href=\"https://www.github.com/Kombatant/prism\">https://www.github.com/Kombatant/prism</a></p>"
         "<p>Use Prism to import GLSL shader pairs or supported KDL sources, generate KWin effect packages, "
-        "and make them available in System Settings under animation options.</p>"));
+        "and make them available in System Settings under animation options.</p>").arg(QCoreApplication::applicationVersion()));
     layout->addWidget(detailsLabel);
 
     layout->addStretch(1);
@@ -457,6 +476,10 @@ void MainWindow::installEffect()
     GlslEffectInstaller::InstallRequest request;
     request.effectName = m_effectNameEdit->text().trimmed();
     request.category = currentCategory();
+    if (request.category == GlslEffectInstaller::Category::MinimizeRestore) {
+        request.taskbarAnchor = m_taskbarCombo->currentData().toString();
+        request.reverseOnInterrupt = m_reverseCheck->isChecked();
+    }
     request.firstShaderPath = m_firstShaderEdit->text().trimmed();
     request.secondShaderPath = m_secondShaderEdit->text().trimmed();
     request.reuseSingleShaderForBoth = m_reuseSingleShaderCheck->isChecked();
@@ -489,12 +512,21 @@ void MainWindow::installEffect()
 void MainWindow::updateCategoryUi()
 {
     const GlslEffectInstaller::CategorySpec spec = GlslEffectInstaller::categorySpec(currentCategory());
+    const bool minimize = spec.category == GlslEffectInstaller::Category::MinimizeRestore;
+    m_taskbarLabel->setVisible(minimize);
+    m_taskbarCombo->setVisible(minimize);
+    if (!minimize) {
+        m_taskbarCombo->setCurrentIndex(0);
+    }
     m_firstShaderLabel->setText(spec.firstShaderLabel);
     m_firstShaderEdit->setPlaceholderText(QStringLiteral("/path/to/%1.glsl or /path/to/effect.kdl").arg(spec.firstShaderLabel.toLower().replace(' ', '-')));
     m_secondShaderLabel->setText(spec.secondShaderLabel);
     m_secondShaderEdit->setPlaceholderText(QStringLiteral("/path/to/%1.glsl").arg(spec.secondShaderLabel.toLower().replace(' ', '-')));
-    m_infoLabel->setText(QStringLiteral("Effect packages are installed into ~/.local/share/kwin/effects/ and appear in System Settings -> Animations. "
-                                        "If the first path is a supported .kdl file, the second field is ignored."));
+    m_infoLabel->setText(minimize
+        ? QStringLiteral("Choose the point where the shader disappears. Prism moves that point to the task button without changing the shader. "
+                         "Use Bottom centre for Polar v3. Leave movement off for effects without a single endpoint.")
+        : QStringLiteral("Effect packages are installed into ~/.local/share/kwin/effects/ and appear in System Settings -> Animations. "
+                         "If the first path is a supported .kdl file, the second field is ignored."));
     updateReuseUi();
 }
 
@@ -689,8 +721,14 @@ const GlslEffectInstaller::InstalledEffect *MainWindow::selectedInstalledEffect(
 QString MainWindow::effectSummary(const GlslEffectInstaller::InstalledEffect &effect) const
 {
     const QString state = effect.enabled ? QStringLiteral("enabled") : QStringLiteral("disabled");
+    QString category = effect.category;
+    for (const auto &anchor : GlslEffectInstaller::taskbarAnchors()) {
+        if (anchor.id == effect.taskbarAnchor) {
+            category += QStringLiteral(" · Taskbar (%1)").arg(anchor.label);
+        }
+    }
     return QStringLiteral("%1\n%2 · %3 · %4 KiB · %5 · %6")
-        .arg(effect.name, effect.category, formatSourceKind(effect.sourceKind))
+        .arg(effect.name, category, formatSourceKind(effect.sourceKind))
         .arg(effect.sizeKiB)
         .arg(state, formatHealth(effect.health.health));
 }
